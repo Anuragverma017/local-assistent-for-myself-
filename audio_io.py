@@ -46,11 +46,11 @@ def _list_devices_for_kind(kind: str) -> list[tuple[int | None, str]]:
     }
 
     # Output: WASAPI gives full names + lowest-latency non-stalling callbacks on Windows.
-    # Input: DirectSound gives full names + clean OS resampling at 16 kHz.
+    # Input: DirectSound gives full names + clean 16kHz OS resampling; WASAPI works via auto-resampling.
     api_priority = (
         ("Windows WASAPI", "MME", "Windows DirectSound")
         if kind == "output"
-        else ("Windows DirectSound", "MME", "Windows WASAPI")
+        else ("Windows DirectSound", "Windows WASAPI", "MME")
     )
     seen_names: set[str] = set()
 
@@ -71,21 +71,19 @@ def _list_devices_for_kind(kind: str) -> list[tuple[int | None, str]]:
             ):
                 continue
 
-            if kind == "input":
-                try:
-                    sd.check_input_settings(
-                        device=idx,
-                        samplerate=config.SAMPLE_RATE,
-                        channels=config.CHANNELS,
-                        dtype="float32",
-                    )
-                except Exception:
-                    continue
-
             seen_names.add(norm)
             choices.append((idx, raw_name))
 
     return choices
+
+
+def refresh_audio_backend() -> None:
+    """Re-initialize PortAudio so newly plugged USB/Bluetooth mics appear."""
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
 
 
 def list_input_devices() -> list[tuple[int | None, str]]:
@@ -172,30 +170,58 @@ class AudioInputListener:
         self._frame_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=300)
         self._paused = threading.Event()
         self._stream: sd.InputStream | None = None
+        self._stream_sr: int = sample_rate
+        self._resample_buf = np.empty(0, dtype=np.float32)
+        self.gain: float = 1.0
         self._wave_lock = threading.Lock()
         self._latest_wave = np.zeros(64, dtype=np.float32)
         self._latest_rms: float = 0.0
 
+    def set_gain(self, gain: float) -> None:
+        """Adjust software mic amplification (1.0x to 8.0x) for quiet internal mics."""
+        self.gain = max(0.5, min(8.0, float(gain)))
+
+    def set_vad_threshold(self, threshold: float) -> None:
+        """Adjust VAD sensitivity threshold (lower = more sensitive to soft speech)."""
+        self.vad.threshold = max(0.15, min(0.85, float(threshold)))
+
     def start(self) -> None:
         """Open and start the non-blocking microphone input stream."""
-        self._verify_input_device()
-        try:
-            self._stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                blocksize=self.chunk_samples,
-                channels=config.CHANNELS,
-                dtype="float32",
-                device=self.device_index,
-                callback=self._audio_callback,
-            )
-            self._stream.start()
-        except sd.PortAudioError as exc:
-            raise AudioDeviceError(
-                f"Failed to open microphone input stream: {exc}. "
-                "Check Windows microphone privacy permissions and default input device."
-            ) from exc
+        dev_info = self._verify_input_device()
+        native_sr = int(dev_info.get("default_samplerate", 0) or 0)
+        candidate_rates = [self.sample_rate]
+        if native_sr > 0 and native_sr not in candidate_rates:
+            candidate_rates.append(native_sr)
 
-    def _verify_input_device(self) -> None:
+        self._resample_buf = np.empty(0, dtype=np.float32)
+        last_exc: Exception | None = None
+        for sr in candidate_rates:
+            block = (
+                self.chunk_samples
+                if sr == self.sample_rate
+                else max(256, int(round(self.chunk_samples * (sr / self.sample_rate))))
+            )
+            try:
+                self._stream = sd.InputStream(
+                    samplerate=sr,
+                    blocksize=block,
+                    channels=config.CHANNELS,
+                    dtype="float32",
+                    device=self.device_index,
+                    callback=self._audio_callback,
+                )
+                self._stream.start()
+                self._stream_sr = sr
+                return
+            except sd.PortAudioError as exc:
+                last_exc = exc
+
+        raise AudioDeviceError(
+            f"Failed to open microphone input stream: {last_exc}. "
+            "Check Windows microphone privacy permissions or pick another Mic."
+        ) from last_exc
+
+    def _verify_input_device(self) -> dict:
         try:
             if self.device_index is not None:
                 info = sd.query_devices(self.device_index, kind="input")
@@ -203,11 +229,32 @@ class AudioInputListener:
                 info = sd.query_devices(kind="input")
             if not info or info.get("max_input_channels", 0) < 1:
                 raise AudioDeviceError("No active input channels found on microphone.")
+            return dict(info)
         except Exception as exc:
             raise AudioDeviceError(
                 f"No working microphone detected ({exc}). "
                 "Connect a microphone or enable microphone access in Windows Settings."
             ) from exc
+
+    def _push_16k_chunk(self, chunk: np.ndarray) -> None:
+        rms = float(np.sqrt(np.mean(np.square(chunk), dtype=np.float32)))
+        step = max(1, len(chunk) // 64)
+        sampled = chunk[::step][:64]
+        with self._wave_lock:
+            self._latest_rms = rms
+            if len(sampled) == 64:
+                self._latest_wave[:] = sampled
+            else:
+                self._latest_wave[: len(sampled)] = sampled
+                self._latest_wave[len(sampled) :] = 0.0
+        try:
+            self._frame_queue.put_nowait(chunk)
+        except queue.Full:
+            try:
+                self._frame_queue.get_nowait()
+                self._frame_queue.put_nowait(chunk)
+            except queue.Empty:
+                pass
 
     def _audio_callback(
         self,
@@ -222,28 +269,27 @@ class AudioInputListener:
                 self._latest_wave.fill(0.0)
             return
 
-        # Copy mono channel immediately so PortAudio can reuse its buffer safely
-        chunk = np.array(indata[:, 0], dtype=np.float32, copy=True)
-        rms = float(np.sqrt(np.mean(np.square(chunk), dtype=np.float32)))
-        # Downsample chunk to 64 points for lightweight UI waveform rendering
-        step = max(1, len(chunk) // 64)
-        sampled = chunk[::step][:64]
-        with self._wave_lock:
-            self._latest_rms = rms
-            if len(sampled) == 64:
-                self._latest_wave[:] = sampled
-            else:
-                self._latest_wave[: len(sampled)] = sampled
-                self._latest_wave[len(sampled) :] = 0.0
-        try:
-            self._frame_queue.put_nowait(chunk)
-        except queue.Full:
-            # Drop oldest frame if consumer fell behind
-            try:
-                self._frame_queue.get_nowait()
-                self._frame_queue.put_nowait(chunk)
-            except queue.Empty:
-                pass
+        # Copy mono channel immediately and apply optional mic gain
+        raw = np.array(indata[:, 0], dtype=np.float32, copy=True)
+        if self.gain != 1.0:
+            raw = np.clip(raw * self.gain, -1.0, 1.0)
+
+        if self._stream_sr == self.sample_rate:
+            self._push_16k_chunk(raw)
+            return
+
+        from scipy.signal import resample_poly
+
+        gcd = math.gcd(self.sample_rate, self._stream_sr)
+        up = self.sample_rate // gcd
+        down = self._stream_sr // gcd
+        resampled = resample_poly(raw, up, down).astype(np.float32, copy=False)
+        buf = np.concatenate((self._resample_buf, resampled)) if self._resample_buf.size else resampled
+        pos = 0
+        while pos + self.chunk_samples <= len(buf):
+            self._push_16k_chunk(buf[pos : pos + self.chunk_samples])
+            pos += self.chunk_samples
+        self._resample_buf = buf[pos:].copy() if pos < len(buf) else np.empty(0, dtype=np.float32)
 
     def pause(self) -> None:
         """Mute incoming microphone frames (used while TTS is speaking)."""
