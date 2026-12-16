@@ -27,7 +27,7 @@ from assistant import (
     is_exit_command,
 )
 from audio_io import AudioDeviceError, AudioInputListener, AudioPlaybackQueue
-
+# updated file is this 
 # ---------------------------------------------------------------------------
 # Dark Theme Palette
 # ---------------------------------------------------------------------------
