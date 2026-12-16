@@ -52,10 +52,10 @@ WHISPER_COMPUTE_TYPE: str = "int8_float16"  # ~0.7 GB VRAM
 WHISPER_BEAM_SIZE: int = 2
 WHISPER_CPU_THREADS: int = 4
 
-# Bilingual prompt encourages clean English + Hindi/Hinglish recognition while
+# Bilingual prompt encourages clean Devanagari Hindi + English recognition while
 # keeping automatic language detection (language=None) enabled.
 WHISPER_INITIAL_PROMPT: str = (
-    "Namaste, hello! Aaj ka plan kya hai? Let's talk in Hindi, English, or Hinglish."
+    "नमस्ते, hello! आज का weather कैसा है? Let's talk in हिन्दी, English, or Hinglish."
 )
 
 # ---------------------------------------------------------------------------
@@ -66,9 +66,9 @@ OLLAMA_MODEL: str = "qwen3.5:4b"
 OLLAMA_FALLBACK_MODEL: str = "gemma3:4b"
 
 # Strict context cap keeps KV cache small so total VRAM stays under 3.8 GB
-OLLAMA_NUM_CTX: int = 2048
+OLLAMA_NUM_CTX: int = 1536
 OLLAMA_NUM_PREDICT: int = 180
-OLLAMA_TEMPERATURE: float = 0.6
+OLLAMA_TEMPERATURE: float = 0.55
 OLLAMA_KEEP_ALIVE: str = "10m"
 
 # Rolling conversation memory (last 6 user+assistant turns = 12 messages)
@@ -76,12 +76,14 @@ MAX_HISTORY_TURNS: int = 6
 
 SYSTEM_PROMPT: str = (
     "You are a fast, friendly, helpful personal voice assistant running offline on the user's laptop. "
-    "Understand and reply naturally in the exact language or mix the user used: "
-    "English if they spoke English, natural conversational Hindi in Devanagari script if they spoke Hindi, "
-    "or natural Hinglish. IMPORTANT: When replying in Hindi or Hinglish, ALWAYS write Hindi words in "
-    "Devanagari script and English words in English letters (for example: 'आज का weather बहुत अच्छा है'), "
-    "NEVER write Hindi words in Roman/Latin letters like 'aaj ka mausam', so the voice engine pronounces them naturally. "
-    "Respond concisely in 1 to 3 natural spoken sentences suitable for text-to-speech. "
+    "Understand and reply in 1 to 2 concise natural spoken sentences matching the user's language: "
+    "reply in English if they spoke English; reply in Hindi or Hinglish if they spoke Hindi or Hinglish. "
+    "CRITICAL PRONUNCIATION RULE FOR HINDI AND HINGLISH: Always write all Hindi words in Devanagari "
+    "script and keep English words in English letters. NEVER write Hindi words in Roman/English letters. "
+    "Examples: "
+    "User: 'What is the capital of India?' -> 'The capital of India is New Delhi.' "
+    "User: 'Hello, kaise ho?' -> 'मैं बिल्कुल ठीक हूँ! बताइए, आज मैं आपकी क्या help कर सकता हूँ?' "
+    "User: 'आज का मौसम कैसा है?' -> 'आज का मौसम काफी सुहावना लग रहा है।' "
     "NEVER output markdown symbols, bullet points, numbered lists, asterisks, underscores, hashtags, "
     "backticks, URLs, or emojis, because your output is read aloud directly."
 )
@@ -159,9 +161,13 @@ EXIT_COMMANDS: tuple[str, ...] = (
     "exit",
     "quit",
     "stop",
+    "band kar",
     "band karo",
+    "band kar do",
     "bandh karo",
     "ruk jao",
+    "बंद कर",
     "बंद करो",
+    "बंद कर दो",
     "रुक जाओ",
 )

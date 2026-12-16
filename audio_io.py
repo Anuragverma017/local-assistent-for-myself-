@@ -29,6 +29,75 @@ class AudioDeviceError(RuntimeError):
     """Raised when no usable microphone or speaker device is available."""
 
 
+def _list_devices_for_kind(kind: str) -> list[tuple[int | None, str]]:
+    """Return clean `(device_index, label)` choices for `'input'` or `'output'`."""
+    choices: list[tuple[int | None, str]] = [(None, "System Default")]
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return choices
+
+    skip_names = {
+        "microsoft sound mapper - input",
+        "microsoft sound mapper - output",
+        "primary sound capture driver",
+        "primary sound driver",
+    }
+
+    # Output: WASAPI gives full names + lowest-latency non-stalling callbacks on Windows.
+    # Input: DirectSound gives full names + clean OS resampling at 16 kHz.
+    api_priority = (
+        ("Windows WASAPI", "MME", "Windows DirectSound")
+        if kind == "output"
+        else ("Windows DirectSound", "MME", "Windows WASAPI")
+    )
+    seen_names: set[str] = set()
+
+    for preferred_api in api_priority:
+        for idx, dev in enumerate(devices):
+            api_name = hostapis[dev["hostapi"]]["name"]
+            if api_name != preferred_api:
+                continue
+            channels = dev["max_input_channels"] if kind == "input" else dev["max_output_channels"]
+            if channels < 1:
+                continue
+            raw_name = str(dev["name"]).strip()
+            norm = raw_name.lower()
+            # Skip system wrappers and 31-char MME-truncated duplicates of DirectSound names
+            if norm in skip_names or any(
+                norm == s or (len(norm) >= 25 and s.startswith(norm)) or (len(s) >= 25 and norm.startswith(s))
+                for s in seen_names
+            ):
+                continue
+
+            if kind == "input":
+                try:
+                    sd.check_input_settings(
+                        device=idx,
+                        samplerate=config.SAMPLE_RATE,
+                        channels=config.CHANNELS,
+                        dtype="float32",
+                    )
+                except Exception:
+                    continue
+
+            seen_names.add(norm)
+            choices.append((idx, raw_name))
+
+    return choices
+
+
+def list_input_devices() -> list[tuple[int | None, str]]:
+    """Return selectable microphone devices `(index, display_name)`."""
+    return _list_devices_for_kind("input")
+
+
+def list_output_devices() -> list[tuple[int | None, str]]:
+    """Return selectable speaker/headphone devices `(index, display_name)`."""
+    return _list_devices_for_kind("output")
+
+
 class VoiceActivityDetector:
     """Speech detector using Silero VAD (CPU) with automatic RMS fallback."""
 
@@ -274,6 +343,17 @@ class AudioInputListener:
                 pass
             self._stream = None
 
+    def set_device(self, device_index: int | None) -> None:
+        """Hot-swap the active microphone input device safely."""
+        was_paused = self._paused.is_set()
+        self.close()
+        self.device_index = device_index
+        self.clear_buffer()
+        self.vad.reset()
+        self.start()
+        if not was_paused:
+            self._paused.clear()
+
 
 def _load_piper_voice(model_path: Path, config_path: Path):
     """Load PiperVoice strictly on CPU across both piper-tts 1.2.x and 1.3.x APIs."""
@@ -440,7 +520,7 @@ def _parse_voice_spec(voice_spec: str) -> tuple[str, str]:
 
 
 class AudioPlaybackQueue:
-    """Thread-safe CPU TTS queue (Kokoro-ONNX or Piper) with continuous speaker output."""
+    """Thread-safe CPU TTS queue (Kokoro-ONNX or Piper) with non-blocking callback output."""
 
     def __init__(
         self,
@@ -450,6 +530,7 @@ class AudioPlaybackQueue:
         device_index: int | None = config.OUTPUT_DEVICE_INDEX,
         on_speaking_start: Callable[[], None] | None = None,
         on_speaking_end: Callable[[], None] | None = None,
+        on_stall_warning: Callable[[str], None] | None = None,
     ) -> None:
         self._engine_kind = "kokoro"
         self._kokoro: _KokoroEngine | None = None
@@ -463,8 +544,10 @@ class AudioPlaybackQueue:
             self._init_from_spec(voice_spec)
 
         self.device_index = device_index
+        self._stream_sr: int = self.sample_rate
         self.on_speaking_start = on_speaking_start
         self.on_speaking_end = on_speaking_end
+        self.on_stall_warning = on_stall_warning
 
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._stop_event = threading.Event()
@@ -478,30 +561,118 @@ class AudioPlaybackQueue:
         self._latest_wave = np.zeros(64, dtype=np.float32)
         self._latest_rms: float = 0.0
 
+        # Non-blocking callback PCM ring buffer (prevents PortAudio write deadlocks)
+        self._pcm_lock = threading.Lock()
+        self._pcm_chunks: deque[np.ndarray] = deque()
+        self._current_chunk: np.ndarray | None = None
+        self._current_pos: int = 0
+        self._samples_consumed: int = 0
+
         self._stream = self._open_output_stream()
         self._worker = threading.Thread(target=self._worker_loop, name="PiperTTSWorker", daemon=True)
         self._worker.start()
 
     def _open_output_stream(self) -> sd.OutputStream:
+        """Open callback OutputStream at voice sample rate or device default rate."""
+        candidate_rates = [self.sample_rate]
         try:
-            stream = sd.OutputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="int16",
-                device=self.device_index,
+            dev_info = (
+                sd.query_devices(self.device_index, kind="output")
+                if self.device_index is not None
+                else sd.query_devices(kind="output")
             )
-            stream.start()
-            return stream
-        except sd.PortAudioError as exc:
-            raise AudioDeviceError(
-                f"Failed to open speaker output stream: {exc}. "
-                "Check your Windows default playback device."
-            ) from exc
+            native_sr = int(dev_info.get("default_samplerate", 0) or 0)
+            if native_sr > 0 and native_sr not in candidate_rates:
+                candidate_rates.append(native_sr)
+        except Exception:
+            pass
+
+        last_exc: Exception | None = None
+        for sr in candidate_rates:
+            try:
+                stream = sd.OutputStream(
+                    samplerate=sr,
+                    channels=1,
+                    dtype="int16",
+                    device=self.device_index,
+                    callback=self._audio_out_callback,
+                )
+                stream.start()
+                self._stream_sr = sr
+                return stream
+            except sd.PortAudioError as exc:
+                last_exc = exc
+
+        raise AudioDeviceError(
+            f"Failed to open speaker output stream: {last_exc}. "
+            "Check your Windows default playback device."
+        ) from last_exc
+
+    def _audio_out_callback(
+        self,
+        outdata: np.ndarray,
+        frames: int,
+        time_info: object,  # noqa: ARG002
+        status: sd.CallbackFlags,  # noqa: ARG002
+    ) -> None:
+        out_col = outdata[:, 0]
+        written = 0
+
+        with self._pcm_lock:
+            if self._interrupt_event.is_set() or self._stop_event.is_set():
+                self._pcm_chunks.clear()
+                self._current_chunk = None
+                self._current_pos = 0
+                out_col.fill(0)
+                return
+
+            while written < frames:
+                if self._current_chunk is None or self._current_pos >= len(self._current_chunk):
+                    if not self._pcm_chunks:
+                        break
+                    self._current_chunk = self._pcm_chunks.popleft()
+                    self._current_pos = 0
+
+                avail = len(self._current_chunk) - self._current_pos
+                take = min(frames - written, avail)
+                out_col[written : written + take] = self._current_chunk[
+                    self._current_pos : self._current_pos + take
+                ]
+                self._current_pos += take
+                written += take
+                self._samples_consumed += take
+
+        if written < frames:
+            out_col[written:] = 0
+
+        if written > 0:
+            self._update_output_wave(out_col[:written])
+        else:
+            with self._wave_lock:
+                self._latest_rms = 0.0
+                self._latest_wave.fill(0.0)
+
+    def _clear_pcm_buffer(self) -> None:
+        with self._pcm_lock:
+            self._pcm_chunks.clear()
+            self._current_chunk = None
+            self._current_pos = 0
+
+    def _has_pending_pcm(self) -> bool:
+        with self._pcm_lock:
+            if self._current_chunk is not None and self._current_pos < len(self._current_chunk):
+                return True
+            return bool(self._pcm_chunks)
 
     @property
     def is_speaking(self) -> bool:
         with self._speaking_lock:
             return self._is_speaking
+
+    def pending_count(self) -> int:
+        """Return number of queued or currently speaking TTS sentences."""
+        q_size = self._queue.qsize()
+        return q_size + (1 if self.is_speaking else 0)
 
     def enqueue(self, sentence: str) -> None:
         """Queue a cleaned sentence for immediate sequential TTS playback."""
@@ -518,6 +689,7 @@ class AudioPlaybackQueue:
         """Immediately halt current speech playback and clear queued sentences."""
         self._interrupt_event.set()
         self.clear()
+        self._clear_pcm_buffer()
         with self._wave_lock:
             self._latest_rms = 0.0
             self._latest_wave.fill(0.0)
@@ -555,12 +727,25 @@ class AudioPlaybackQueue:
         self.voice, self._syn_config_cls = _load_piper_voice(model_path, config_path)
         self.sample_rate = int(self.voice.config.sample_rate)
 
+    def set_device(self, device_index: int | None) -> None:
+        """Hot-swap the speaker output device safely between utterances."""
+        self.interrupt()
+        self.wait_until_done(timeout=2.0)
+        with self._voice_lock:
+            self.device_index = device_index
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = self._open_output_stream()
+
     def reload_voice(self, voice_spec_or_path: str | Path, config_path: Path | None = None) -> None:
         """Hot-swap between Kokoro and Piper CPU voices safely between utterances."""
         self.interrupt()
         self.wait_until_done(timeout=2.0)
 
-        old_sr = self.sample_rate
+        old_sr = self._stream_sr
         with self._voice_lock:
             if isinstance(voice_spec_or_path, Path) or config_path is not None:
                 m_path = Path(voice_spec_or_path)
@@ -665,17 +850,49 @@ class AudioPlaybackQueue:
                 self._latest_wave[: len(sampled)] = sampled
                 self._latest_wave[len(sampled) :] = 0.0
 
-    def _worker_loop(self) -> None:
-        silence_samples = int(self.sample_rate * config.TTS_SENTENCE_SILENCE)
-        tail_silence = np.zeros(silence_samples, dtype=np.int16) if silence_samples > 0 else None
-        # Write 40ms slices so Stop button interrupts playback almost instantaneously
-        slice_len = max(256, int(self.sample_rate * 0.04))
+    def _resample_if_needed(self, pcm: np.ndarray) -> np.ndarray:
+        if self._stream_sr == self.sample_rate or pcm.size == 0:
+            return pcm
+        from scipy.signal import resample_poly
 
+        gcd = math.gcd(self._stream_sr, self.sample_rate)
+        up = self._stream_sr // gcd
+        down = self.sample_rate // gcd
+        resampled = resample_poly(pcm.astype(np.float32), up, down)
+        return np.clip(resampled, -32768.0, 32767.0).astype(np.int16)
+
+    def _wait_pcm_drain_with_watchdog(self) -> None:
+        """Wait until callback plays buffered PCM, aborting cleanly if device stalls."""
+        last_consumed = self._samples_consumed
+        last_progress_ts = time.perf_counter()
+
+        while self._has_pending_pcm():
+            if self._stop_event.is_set() or self._interrupt_event.is_set():
+                self._clear_pcm_buffer()
+                break
+
+            now = time.perf_counter()
+            cur_consumed = self._samples_consumed
+            if cur_consumed != last_consumed:
+                last_consumed = cur_consumed
+                last_progress_ts = now
+            elif (now - last_progress_ts) >= 1.8:
+                # Output device (e.g. disconnected Bluetooth headset) stopped pulling frames
+                self._clear_pcm_buffer()
+                if self.on_stall_warning is not None:
+                    self.on_stall_warning(
+                        "Speaker device stalled (check Bluetooth/Speaker selection); continuing without audio."
+                    )
+                break
+
+            time.sleep(0.03)
+
+    def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
                 text = self._queue.get(timeout=0.1)
             except queue.Empty:
-                if self._queue.empty():
+                if self._queue.empty() and not self._has_pending_pcm():
                     self._set_speaking(False)
                     with self._wave_lock:
                         self._latest_rms = 0.0
@@ -699,35 +916,35 @@ class AudioPlaybackQueue:
                 for pcm_chunk in self._synthesize_chunks(text):
                     if self._stop_event.is_set() or self._interrupt_event.is_set():
                         break
-                    for offset in range(0, len(pcm_chunk), slice_len):
-                        if self._stop_event.is_set() or self._interrupt_event.is_set():
-                            break
-                        piece = pcm_chunk[offset : offset + slice_len]
-                        if piece.size > 0:
-                            self._update_output_wave(piece)
-                            self._stream.write(piece)
+                    out_pcm = self._resample_if_needed(pcm_chunk)
+                    if out_pcm.size > 0:
+                        with self._pcm_lock:
+                            self._pcm_chunks.append(out_pcm)
 
+                silence_samples = int(self._stream_sr * config.TTS_SENTENCE_SILENCE)
                 if (
-                    tail_silence is not None
+                    silence_samples > 0
                     and not self._stop_event.is_set()
                     and not self._interrupt_event.is_set()
                 ):
-                    with self._wave_lock:
-                        self._latest_rms = 0.0
-                        self._latest_wave.fill(0.0)
-                    self._stream.write(tail_silence)
+                    with self._pcm_lock:
+                        self._pcm_chunks.append(np.zeros(silence_samples, dtype=np.int16))
             except Exception as exc:
                 print(f"\n[TTS Error] Failed to synthesize/play sentence: {exc}")
             finally:
                 self._queue.task_done()
 
+            # If this was the last queued sentence, wait for speaker playback (with stall protection)
             if self._queue.empty():
-                self._set_speaking(False)
-                with self._wave_lock:
-                    self._latest_rms = 0.0
-                    self._latest_wave.fill(0.0)
-                self._idle_event.set()
+                self._wait_pcm_drain_with_watchdog()
+                if self._queue.empty():
+                    self._set_speaking(False)
+                    with self._wave_lock:
+                        self._latest_rms = 0.0
+                        self._latest_wave.fill(0.0)
+                    self._idle_event.set()
 
+        self._clear_pcm_buffer()
         self._set_speaking(False)
         with self._wave_lock:
             self._latest_rms = 0.0
@@ -736,7 +953,7 @@ class AudioPlaybackQueue:
 
     def close(self) -> None:
         """Stop worker thread and close speaker stream cleanly."""
-        self.clear()
+        self.interrupt()
         self._stop_event.set()
         self._queue.put(None)
         if self._worker.is_alive():

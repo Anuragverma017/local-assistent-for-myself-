@@ -26,7 +26,13 @@ from assistant import (
     SpeechTranscriber,
     is_exit_command,
 )
-from audio_io import AudioDeviceError, AudioInputListener, AudioPlaybackQueue
+from audio_io import (
+    AudioDeviceError,
+    AudioInputListener,
+    AudioPlaybackQueue,
+    list_input_devices,
+    list_output_devices,
+)
 # updated file is this 
 # ---------------------------------------------------------------------------
 # Dark Theme Palette
@@ -72,11 +78,20 @@ class VoiceAssistantGUI:
 
         # Thread synchronization
         self._app_closing = threading.Event()
+        self._backend_ready = threading.Event()
         self._running_event = threading.Event()   # Set when Play is active
         self._listen_stop_event = threading.Event()
-        self._turn_cancel_event = threading.Event()
-        self._turn_lock = threading.Lock()
+        self._active_turn_cancel = threading.Event()
+        self._cancel_lock = threading.Lock()
         self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+
+        # Turn queue for sequential voice + typed chat processing (with queue visibility)
+        self._turn_queue: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._queue_lock = threading.Lock()
+        self._active_stage: str = ""
+        self._queued_labels: list[str] = []
+        self._mic_devices: list[tuple[int | None, str]] = [(None, "System Default")]
+        self._speaker_devices: list[tuple[int | None, str]] = [(None, "System Default")]
 
         # UI state
         self._state = "Loading..."
@@ -269,6 +284,69 @@ class VoiceAssistantGUI:
         self._voice_combo.pack(side=tk.LEFT)
         self._voice_combo.bind("<<ComboboxSelected>>", self._on_voice_selected)
 
+        # 2b. Audio Device Selector & Live Process Queue Row
+        dev_bar = tk.Frame(self.root, bg=BG_ROOT, padx=16, pady=2)
+        dev_bar.pack(fill=tk.X, pady=(0, 6))
+
+        tk.Label(
+            dev_bar, text="Mic:", font=("Segoe UI", 9, "bold"), fg=TEXT_MUTED, bg=BG_ROOT
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
+        self._mic_var = tk.StringVar(value="System Default")
+        self._mic_combo = ttk.Combobox(
+            dev_bar,
+            textvariable=self._mic_var,
+            values=["System Default"],
+            state="readonly",
+            width=26,
+            style="Dark.TCombobox",
+        )
+        self._mic_combo.pack(side=tk.LEFT, padx=(0, 4))
+        self._mic_combo.bind("<<ComboboxSelected>>", self._on_mic_selected)
+
+        tk.Label(
+            dev_bar, text="Speaker:", font=("Segoe UI", 9, "bold"), fg=TEXT_MUTED, bg=BG_ROOT
+        ).pack(side=tk.LEFT, padx=(8, 4))
+
+        self._speaker_var = tk.StringVar(value="System Default")
+        self._speaker_combo = ttk.Combobox(
+            dev_bar,
+            textvariable=self._speaker_var,
+            values=["System Default"],
+            state="readonly",
+            width=26,
+            style="Dark.TCombobox",
+        )
+        self._speaker_combo.pack(side=tk.LEFT, padx=(0, 4))
+        self._speaker_combo.bind("<<ComboboxSelected>>", self._on_speaker_selected)
+
+        self._refresh_devs_btn = tk.Button(
+            dev_bar,
+            text="↻",
+            command=self._refresh_audio_devices,
+            font=("Segoe UI", 9, "bold"),
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            activebackground=BORDER,
+            activeforeground=TEXT_PRIMARY,
+            relief=tk.FLAT,
+            padx=7,
+            pady=1,
+            cursor="hand2",
+        )
+        self._refresh_devs_btn.pack(side=tk.LEFT, padx=(2, 8))
+
+        self._queue_label = tk.Label(
+            dev_bar,
+            text="Queue: Idle",
+            font=("Segoe UI", 9, "bold"),
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+            padx=10,
+            pady=3,
+        )
+        self._queue_label.pack(side=tk.RIGHT)
+
         # 3. Real-Time Waveform Visualizer
         wave_card = tk.Frame(
             self.root,
@@ -396,7 +474,7 @@ class VoiceAssistantGUI:
         if detail:
             self._wave_activity.configure(text=detail, fg=color)
 
-        ready = self.brain is not None and self.playback is not None and self.listener is not None
+        ready = self._backend_ready.is_set()
         if not ready:
             self._play_btn.configure(state=tk.DISABLED)
             self._stop_btn.configure(state=tk.DISABLED)
@@ -461,7 +539,36 @@ class VoiceAssistantGUI:
                 self._set_ui_state("Listening...", "Microphone live — speak in Hindi, English, or Hinglish")
 
         self._draw_waveform()
+        self._update_queue_badge()
         self.root.after(33, self._ui_tick)
+
+    def _update_queue_badge(self) -> None:
+        with self._queue_lock:
+            stage = self._active_stage
+            waiting = list(self._queued_labels)
+
+        tts_pending = self.playback.pending_count() if self.playback is not None else 0
+        parts: list[str] = []
+        if stage:
+            parts.append(stage)
+        if tts_pending > 0:
+            parts.append(f"TTS: {tts_pending} in queue")
+        if waiting:
+            preview = waiting[0][:24] + ("..." if len(waiting[0]) > 24 else "")
+            parts.append(f"{len(waiting)} queued ({preview})")
+
+        if not parts:
+            self._queue_label.configure(text="Queue: Idle", fg=TEXT_MUTED)
+        else:
+            total = len(waiting) + (1 if stage else 0) + tts_pending
+            self._queue_label.configure(
+                text=f"Process in Queue ({total}): " + " • ".join(parts),
+                fg=ACCENT_AMBER,
+            )
+
+    def _set_active_stage(self, stage: str) -> None:
+        with self._queue_lock:
+            self._active_stage = stage
 
     def _draw_waveform(self) -> None:
         canvas = self._wave_canvas
@@ -542,15 +649,21 @@ class VoiceAssistantGUI:
 
             self._post("state", ("Loading...", f"Loading TTS ({config.TTS_VOICE_NAME}) on CPU..."))
             self.listener = AudioInputListener()
-            self.playback = AudioPlaybackQueue(on_speaking_start=self.listener.pause)
+            self.playback = AudioPlaybackQueue(
+                on_speaking_start=self.listener.pause,
+                on_stall_warning=lambda msg: self._post("err", msg),
+            )
             self._post("sys", f"CPU TTS ready (0 GB VRAM, {self.playback.sample_rate} Hz).")
 
             self.listener.start()
             self._post("sys", f"Microphone active ({self.listener.vad.backend_name}). Ready!")
 
+            self.root.after(0, self._refresh_audio_devices)
+            self._backend_ready.set()
             self._running_event.set()
             self._post("ready", None)
 
+            threading.Thread(target=self._turn_worker, name="TurnWorker", daemon=True).start()
             threading.Thread(target=self._voice_loop, name="VoiceLoop", daemon=True).start()
 
         except (FileNotFoundError, AudioDeviceError, RuntimeError) as exc:
@@ -560,27 +673,98 @@ class VoiceAssistantGUI:
             self._post("err", f"Unexpected startup error: {exc}")
             self._post("state", ("Error", str(exc)))
 
+    def _new_turn_cancel_event(self) -> threading.Event:
+        """Create a fresh per-turn cancellation event so Stop->Play never revives old turns."""
+        with self._cancel_lock:
+            self._active_turn_cancel.set()
+            evt = threading.Event()
+            self._active_turn_cancel = evt
+            return evt
+
+    def _cancel_active_turn(self) -> None:
+        with self._cancel_lock:
+            self._active_turn_cancel.set()
+
     def on_play(self) -> None:
         """Start or resume hands-free listening."""
         if self.listener is None or self.playback is None:
             return
-        self._turn_cancel_event.clear()
         self._listen_stop_event.clear()
         self._running_event.set()
         self.listener.resume()
         self._post("state", ("Listening...", "Microphone live — speak in Hindi, English, or Hinglish"))
 
     def on_stop(self) -> None:
-        """Immediately halt TTS speaking, cancel LLM streaming, and pause mic."""
+        """Immediately halt TTS speaking, cancel queued/active turns, and pause mic."""
         self._running_event.clear()
-        self._turn_cancel_event.set()
+        self._cancel_active_turn()
         self._listen_stop_event.set()
+        self._drain_turn_queue()
+        self._set_active_stage("")
         if self.playback is not None:
             self.playback.interrupt()
         if self.listener is not None:
             self.listener.pause()
         self._post("bot_done", None)
         self._post("state", ("Stopped", "Stopped — press ▶ Play to resume listening"))
+
+    def _drain_turn_queue(self) -> None:
+        with self._queue_lock:
+            self._queued_labels.clear()
+        while True:
+            try:
+                item = self._turn_queue.get_nowait()
+                if item is None:
+                    self._turn_queue.put(None)
+                    break
+                self._turn_queue.task_done()
+            except queue.Empty:
+                break
+
+    def _refresh_audio_devices(self) -> None:
+        self._mic_devices = list_input_devices()
+        mic_names = [name for _, name in self._mic_devices]
+        self._mic_combo.configure(values=mic_names)
+        if self._mic_var.get() not in mic_names and mic_names:
+            self._mic_var.set(mic_names[0])
+
+        self._speaker_devices = list_output_devices()
+        spk_names = [name for _, name in self._speaker_devices]
+        self._speaker_combo.configure(values=spk_names)
+        if self._speaker_var.get() not in spk_names and spk_names:
+            self._speaker_var.set(spk_names[0])
+
+    def _on_mic_selected(self, _event: object = None) -> None:
+        if self.listener is None:
+            return
+        chosen_name = self._mic_var.get()
+        dev_idx = next((idx for idx, name in self._mic_devices if name == chosen_name), None)
+
+        def _swap() -> None:
+            try:
+                assert self.listener is not None
+                self.listener.set_device(dev_idx)
+                self._post("sys", f"Switched microphone to '{chosen_name}'.")
+            except Exception as exc:
+                self._post("err", f"Failed to switch microphone: {exc}")
+
+        threading.Thread(target=_swap, daemon=True).start()
+
+    def _on_speaker_selected(self, _event: object = None) -> None:
+        if self.playback is None:
+            return
+        chosen_name = self._speaker_var.get()
+        dev_idx = next((idx for idx, name in self._speaker_devices if name == chosen_name), None)
+
+        def _swap() -> None:
+            try:
+                assert self.playback is not None
+                self.playback.set_device(dev_idx)
+                self._post("sys", f"Switched speaker to '{chosen_name}'.")
+            except Exception as exc:
+                self._post("err", f"Failed to switch speaker: {exc}")
+
+        threading.Thread(target=_swap, daemon=True).start()
 
     def on_clear_chat(self) -> None:
         """Clear displayed conversation and reset 6-turn rolling memory."""
@@ -648,22 +832,74 @@ class VoiceAssistantGUI:
         threading.Thread(target=_swap, daemon=True).start()
 
     def _on_send_text(self, _event: object = None) -> None:
-        if self.brain is None or self.playback is None:
+        if not self._backend_ready.is_set() or self.brain is None or self.playback is None:
             return
         text = self._text_entry.get().strip()
         if not text:
             return
         self._text_entry.delete(0, tk.END)
 
-        def _run_typed() -> None:
-            self._turn_cancel_event.clear()
-            self._handle_user_input(text, lang="typed", resume_mic_after=self._running_event.is_set())
+        self._enqueue_turn(
+            user_text=text,
+            lang="typed",
+            turn_start=time.perf_counter(),
+            already_logged=False,
+        )
 
-        threading.Thread(target=_run_typed, name="TypedTurn", daemon=True).start()
+    def _enqueue_turn(
+        self,
+        user_text: str,
+        lang: str,
+        turn_start: float,
+        already_logged: bool = False,
+    ) -> None:
+        with self._queue_lock:
+            self._queued_labels.append(user_text)
+        self._turn_queue.put(
+            {
+                "text": user_text,
+                "lang": lang,
+                "turn_start": turn_start,
+                "already_logged": already_logged,
+            }
+        )
 
     # ------------------------------------------------------------------
-    # Real-Time Voice Loop & Shared Turn Handler
+    # Real-Time Voice Loop & Sequential Turn Worker
     # ------------------------------------------------------------------
+    def _turn_worker(self) -> None:
+        while not self._app_closing.is_set():
+            try:
+                item = self._turn_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            if item is None:
+                self._turn_queue.task_done()
+                break
+
+            user_text = str(item["text"])
+            lang = str(item["lang"])
+            turn_start = float(item["turn_start"])
+            already_logged = bool(item["already_logged"])
+
+            with self._queue_lock:
+                if self._queued_labels:
+                    self._queued_labels.pop(0)
+
+            cancel_evt = self._new_turn_cancel_event()
+            try:
+                self._handle_user_input(
+                    user_text,
+                    lang=lang,
+                    cancel_event=cancel_evt,
+                    turn_start=turn_start,
+                    already_logged=already_logged,
+                )
+            finally:
+                self._set_active_stage("")
+                self._turn_queue.task_done()
+
     def _voice_loop(self) -> None:
         assert self.listener and self.transcriber and self.brain and self.playback
 
@@ -682,20 +918,26 @@ class VoiceAssistantGUI:
                 continue
 
             turn_start = time.perf_counter()
-            self._turn_cancel_event.clear()
+            self._set_active_stage("Transcribing speech")
             self._post("state", ("Thinking...", "Transcribing speech on RTX 2050..."))
 
             try:
                 transcript, lang = self.transcriber.transcribe(audio)
             except Exception as exc:
+                self._set_active_stage("")
                 self._post("err", f"STT error: {exc}")
                 continue
 
-            if not transcript or self._turn_cancel_event.is_set():
+            if not transcript:
+                self._set_active_stage("")
+                self._post("state", ("Listening...", "Didn't catch speech clearly — listening again"))
                 continue
 
+            # Always display what the user spoke in the chat section immediately
+            self._post("user_msg", (lang, transcript))
+
             if is_exit_command(transcript):
-                self._post("user_msg", (lang, transcript))
+                self._set_active_stage("Speaking goodbye")
                 self._post("state", ("Speaking...", "Speaking goodbye..."))
                 bye = "ठीक है, मैं रुक रहा हूँ। जब ज़रूरत हो Play दबाइए!"
                 self._post("bot_sentence", bye)
@@ -703,91 +945,107 @@ class VoiceAssistantGUI:
                 self.listener.pause()
                 self.playback.enqueue(bye)
                 self.playback.wait_until_done(timeout=10.0)
+                self._set_active_stage("")
                 self.on_stop()
                 continue
 
-            self._handle_user_input(
-                transcript,
+            # Pause mic while this turn is processed so speaker echo isn't captured
+            self.listener.pause()
+            self._enqueue_turn(
+                user_text=transcript,
                 lang=lang,
                 turn_start=turn_start,
-                resume_mic_after=True,
+                already_logged=True,
             )
 
     def _handle_user_input(
         self,
         user_text: str,
         lang: str,
+        cancel_event: threading.Event,
         turn_start: float | None = None,
-        resume_mic_after: bool = True,
+        already_logged: bool = False,
     ) -> None:
         assert self.brain and self.playback and self.listener
 
-        with self._turn_lock:
-            start_ts = turn_start or time.perf_counter()
+        if cancel_event.is_set() or self._app_closing.is_set():
+            return
+
+        start_ts = turn_start or time.perf_counter()
+        if not already_logged:
             self._post("user_msg", (lang, user_text))
-            self._post("state", ("Thinking...", f"Generating reply with {self.brain.model_name}..."))
 
-            splitter = SentenceStreamSplitter()
-            first_audio_pushed = False
+        self._set_active_stage("Generating reply")
+        self._post("state", ("Thinking...", f"Generating reply with {self.brain.model_name}..."))
 
-            def _emit_sentence(sentence: str) -> None:
-                nonlocal first_audio_pushed
-                if self._turn_cancel_event.is_set():
-                    return
-                if not first_audio_pushed:
-                    self.listener.pause()
-                    ttfa = time.perf_counter() - start_ts
-                    self._post("ttfa", ttfa)
-                    self._post("state", ("Speaking...", f"Speaking via {self._voice_var.get()} (CPU)"))
-                    first_audio_pushed = True
-                self._post("bot_sentence", sentence)
-                self.playback.enqueue(sentence)
+        splitter = SentenceStreamSplitter()
+        first_audio_pushed = False
 
-            try:
-                for token_chunk in self.brain.stream_reply(
-                    user_text, cancel_event=self._turn_cancel_event
-                ):
-                    if self._turn_cancel_event.is_set() or self._app_closing.is_set():
-                        break
-                    for sentence in splitter.feed(token_chunk):
-                        _emit_sentence(sentence)
+        def _emit_sentence(sentence: str) -> None:
+            nonlocal first_audio_pushed
+            if cancel_event.is_set():
+                return
+            if not first_audio_pushed:
+                self.listener.pause()
+                ttfa = time.perf_counter() - start_ts
+                self._post("ttfa", ttfa)
+                self._set_active_stage("Speaking")
+                self._post("state", ("Speaking...", f"Speaking via {self._voice_var.get()} (CPU)"))
+                first_audio_pushed = True
+            self._post("bot_sentence", sentence)
+            self.playback.enqueue(sentence)
 
-                if not self._turn_cancel_event.is_set() and not self._app_closing.is_set():
-                    remainder = splitter.flush()
-                    if remainder:
-                        _emit_sentence(remainder)
+        try:
+            for token_chunk in self.brain.stream_reply(
+                user_text, cancel_event=cancel_event
+            ):
+                if cancel_event.is_set() or self._app_closing.is_set():
+                    break
+                for sentence in splitter.feed(token_chunk):
+                    _emit_sentence(sentence)
 
-                self._post("bot_done", None)
+            if not cancel_event.is_set() and not self._app_closing.is_set():
+                remainder = splitter.flush()
+                if remainder:
+                    _emit_sentence(remainder)
 
-                if first_audio_pushed:
-                    self.playback.wait_until_done()
+            self._post("bot_done", None)
 
-                if (
-                    resume_mic_after
-                    and self._running_event.is_set()
-                    and not self._turn_cancel_event.is_set()
-                    and not self._app_closing.is_set()
-                ):
-                    time.sleep(config.POST_TTS_MIC_GUARD_SEC)
-                    self.listener.resume()
-                    self._post("state", ("Listening...", "Microphone live — speak in Hindi, English, or Hinglish"))
-                elif not self._running_event.is_set():
-                    self._post("state", ("Stopped", "Stopped — press ▶ Play to resume listening"))
+            if first_audio_pushed:
+                self.playback.wait_until_done()
 
-            except Exception as exc:
-                self._post("bot_done", None)
-                self._post("err", f"Ollama error: {exc}")
-                if resume_mic_after and self._running_event.is_set():
-                    self.listener.resume()
-                    self._post("state", ("Listening...", "Microphone live"))
-                else:
-                    self._post("state", ("Stopped", "Ready"))
+            self._set_active_stage("")
+
+            # Only resume mic if listening is active and no further turns are queued
+            if (
+                self._running_event.is_set()
+                and self._turn_queue.empty()
+                and not cancel_event.is_set()
+                and not self._app_closing.is_set()
+            ):
+                time.sleep(config.POST_TTS_MIC_GUARD_SEC)
+                self.listener.resume()
+                self._post("state", ("Listening...", "Microphone live — speak in Hindi, English, or Hinglish"))
+            elif not self._running_event.is_set():
+                self._post("state", ("Stopped", "Stopped — press ▶ Play to resume listening"))
+
+        except Exception as exc:
+            self._set_active_stage("")
+            self._post("bot_done", None)
+            self._post("err", f"Ollama error: {exc}")
+            if self._running_event.is_set():
+                self.listener.resume()
+                self._post("state", ("Listening...", "Microphone live"))
+            else:
+                self._post("state", ("Stopped", "Ready"))
 
     def _on_close(self) -> None:
         self._app_closing.set()
         self._running_event.clear()
-        self._turn_cancel_event.set()
+        self._cancel_active_turn()
         self._listen_stop_event.set()
+        self._drain_turn_queue()
+        self._turn_queue.put(None)
         if self.listener is not None:
             self.listener.close()
         if self.playback is not None:
@@ -799,6 +1057,9 @@ def main() -> None:
     root = tk.Tk()
     VoiceAssistantGUI(root)
     root.mainloop()
+    # Cleanly exit without Windows CTranslate2 CUDA teardown hangs
+    import os
+    os._exit(0)
 
 
 if __name__ == "__main__":

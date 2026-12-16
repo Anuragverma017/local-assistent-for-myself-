@@ -177,12 +177,23 @@ class SpeechTranscriber:
             ) from exc
 
         try:
-            self.model = WhisperModel(
-                config.WHISPER_MODEL_SIZE,
-                device=config.WHISPER_DEVICE,
-                compute_type=config.WHISPER_COMPUTE_TYPE,
-                cpu_threads=config.WHISPER_CPU_THREADS,
-            )
+            # Prefer cached local model first so startup takes ~1s even offline
+            try:
+                self.model = WhisperModel(
+                    config.WHISPER_MODEL_SIZE,
+                    device=config.WHISPER_DEVICE,
+                    compute_type=config.WHISPER_COMPUTE_TYPE,
+                    cpu_threads=config.WHISPER_CPU_THREADS,
+                    local_files_only=True,
+                )
+            except Exception:
+                self.model = WhisperModel(
+                    config.WHISPER_MODEL_SIZE,
+                    device=config.WHISPER_DEVICE,
+                    compute_type=config.WHISPER_COMPUTE_TYPE,
+                    cpu_threads=config.WHISPER_CPU_THREADS,
+                    local_files_only=False,
+                )
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to load faster-whisper '{config.WHISPER_MODEL_SIZE}' on "
@@ -192,6 +203,11 @@ class SpeechTranscriber:
 
     def transcribe(self, audio_f32: np.ndarray) -> tuple[str, str]:
         """Transcribe 16 kHz float32 audio and return (text, detected_language)."""
+        # Gently boost quiet laptop-mic recordings while leaving pure silence untouched
+        peak = float(np.max(np.abs(audio_f32))) if audio_f32.size else 0.0
+        if 0.008 <= peak < 0.5:
+            audio_f32 = (audio_f32 * (0.55 / peak)).astype(np.float32, copy=False)
+
         segments, info = self.model.transcribe(
             audio_f32,
             language=None,  # Auto-detect Hindi, English, and Hinglish
@@ -220,7 +236,7 @@ class OllamaBrain:
     """Streaming local Ollama client with rolling 6-turn memory."""
 
     def __init__(self) -> None:
-        self.client = ollama.Client(host=config.OLLAMA_HOST)
+        self.client = ollama.Client(host=config.OLLAMA_HOST, timeout=30.0)
         self.model_name = self._resolve_model()
         self.history: deque[dict[str, str]] = deque(maxlen=config.MAX_HISTORY_TURNS * 2)
 
@@ -317,23 +333,30 @@ class OllamaBrain:
         full_reply_parts: list[str] = []
 
         cancelled = False
-        for chunk in stream:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
-            msg = getattr(chunk, "message", None)
-            if msg is None and isinstance(chunk, dict):
-                msg = chunk.get("message", {})
-            token = getattr(msg, "content", None)
-            if token is None and isinstance(msg, dict):
-                token = msg.get("content", "")
-            if not token:
-                continue
+        try:
+            for chunk in stream:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                msg = getattr(chunk, "message", None)
+                if msg is None and isinstance(chunk, dict):
+                    msg = chunk.get("message", {})
+                token = getattr(msg, "content", None)
+                if token is None and isinstance(msg, dict):
+                    token = msg.get("content", "")
+                if not token:
+                    continue
 
-            visible = think_filter.feed(token)
-            if visible:
-                full_reply_parts.append(visible)
-                yield visible
+                visible = think_filter.feed(token)
+                if visible:
+                    full_reply_parts.append(visible)
+                    yield visible
+        finally:
+            if cancelled and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
         if not cancelled:
             tail = think_filter.flush()
