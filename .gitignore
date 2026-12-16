@@ -1,0 +1,18 @@
+# Downloaded local model weights (auto-downloaded by setup_models.py)
+models/
+*.onnx
+*.onnx.json
+*.bin
+*.part
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Environment / local logs
+.env
+*.log
